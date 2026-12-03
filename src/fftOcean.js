@@ -87,7 +87,7 @@ export class NoaaFFTOcean {
     this.N = N;
     this.L = domainL;
     this.L2 = 53.7;
-    this.L3 = 18.4; // Real NOAA 3.4s medium wind-wave cascade (breaks reflections into horizontal sea bands!)
+    this.L3 = 14.8; // Real NOAA 3.4s medium wind-wave cascade (breaks reflections into horizontal sea bands!)
     this.rotCos = Math.cos(0.6458);  // +37 deg
     this.rotSin = Math.sin(0.6458);
 
@@ -164,7 +164,7 @@ export class NoaaFFTOcean {
         const sNoaa = sampleNoaaSpectrum(freqHz);
 
         const wavelength = (2.0 * Math.PI) / kLen;
-        const microSuppress = Math.exp(-Math.pow(4.6 / Math.max(wavelength, 0.5), 2.2));
+        const microSuppress = Math.exp(-Math.pow(4.1 / Math.max(wavelength, 0.5), 2.2));
 
         const kdx = kx / kLen;
         const kdz = kz / kLen;
@@ -287,7 +287,7 @@ export class NoaaFFTOcean {
     const v2 = rz / this.L2 + 0.61;
     const h1 = this._sampleBilinearHeight(u1, v1);
     const h2 = this._sampleBilinearHeight(u2, v2);
-    return (h1 * 0.70 + h2 * 0.30) * waveScale;
+    return (h1 * 0.70 + h2 * 0.30) * 1.75 * waveScale;
   }
 
   solveBuoyancy(x, z, span, t, waveScale = 1.0, out = null) {
@@ -342,8 +342,9 @@ export const FFT_OCEAN_GLSL = /* glsl */ `
     if (medWeight > 0.01) {
       vec2 uv3 = (R3 * xz) / uFftDomains.z + vec2(0.71, 0.19);
       vec4 s3 = texture(uFftOcean, uv3);
-      // Real NOAA 3.4s medium wind-wave slope breaks reflections into horizontal ocean bands (zero micro-noise!)
-      vec2 g3 = (R3T * s3.gb) * (0.095 * medWeight * (uFftDomains.x / uFftDomains.z));
+      // Real NOAA 3.4s medium swell physically deforms 3D mesh vertices AND provides exact slope!
+      h += s3.r * 0.22 * medWeight * uWaveScale;
+      vec2 g3 = (R3T * s3.gb) * (0.125 * medWeight * (uFftDomains.x / uFftDomains.z));
       grad += g3;
     }
 

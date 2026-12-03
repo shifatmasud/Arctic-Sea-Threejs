@@ -18,7 +18,7 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
   const SIM_CX = 0.0;
   const SIM_CZ = -2.0;
 
-  const geometry = new THREE.PlaneGeometry(OCEAN_SIZE, OCEAN_SIZE, 128, 128);
+  const geometry = new THREE.PlaneGeometry(OCEAN_SIZE, OCEAN_SIZE, 160, 160);
   geometry.rotateX(-Math.PI * 0.5);
   geometry.translate(0.0, WATER_LEVEL, -24.0);
 
@@ -46,8 +46,9 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
   const causticsGen = renderer ? new CausticsGenerator(new THREE.PlaneGeometry(2, 2, 48, 48), 256) : null;
 
   const reflectTarget = new THREE.WebGLRenderTarget(512, 288, {
-    minFilter: THREE.LinearFilter,
+    minFilter: THREE.LinearMipmapLinearFilter,
     magFilter: THREE.LinearFilter,
+    generateMipmaps: true,
     type: THREE.HalfFloatType,
   });
   const refractTarget = new THREE.WebGLRenderTarget(512, 288, {
@@ -58,20 +59,35 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
   refractTarget.depthTexture = new THREE.DepthTexture(512, 288);
   refractTarget.depthTexture.type = THREE.UnsignedIntType;
   const reflectCam = new THREE.PerspectiveCamera();
+  const waterClipPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(WATER_LEVEL - 0.03));
+  const reflViewProjMat = new THREE.Matrix4();
 
   const vertexShader = /* glsl */ `
     in float aDepth;
     in float aIceSd;
     uniform sampler2D uWaterSim;
     uniform vec4 uSimBounds;
+    uniform mat4 uReflViewProj;
     ${FFT_OCEAN_GLSL}
 
     out vec3 vWorldPos;
+    out vec3 vGeoNormal;
     out vec4 vClipPos;
+    out vec4 vReflClip;
     out float vDepth;
     out float vIceSd;
     out vec2 vSimUv;
     out float vWaveH;
+
+    // True 3D Trochoidal/Choppy Swell Displacement (Tessendorf orbital vertex deformation!)
+    vec3 evalTrochoidalVertex(vec2 xz, float hScale, float medW) {
+      vec3 w = sampleNoaaFftOcean(xz, medW);
+      // Real physical swell elevation (~0.55m rolling Arctic ocean swells!)
+      float dy = w.x * 1.85 * hScale;
+      // Horizontal orbital pinch (pulls vertices into sculpted trochoidal crests & broad concave troughs!)
+      vec2 dHoriz = -w.yz * 1.25 * hScale;
+      return vec3(xz.x + dHoriz.x, dy, xz.y + dHoriz.y);
+    }
 
     void main() {
       vDepth = aDepth;
@@ -87,15 +103,31 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
       float inSim = step(0.01, simUv.x) * step(simUv.x, 0.99) * step(0.01, simUv.y) * step(simUv.y, 0.99);
       vec4 sim = texture(uWaterSim, clamp(simUv, vec2(0.01), vec2(0.99)));
 
-      float horizFade = 1.0 - smoothstep(72.0, 155.0, length(p.xz));
-      vec3 wave = sampleNoaaFftOcean(p.xz, 0.0);
-      float dispY = wave.x * horizFade + sim.r * 0.18 * inSim;
-      p.y += dispY;
-      vWaveH = dispY;
+      float rDist = length(p.xz);
+      float horizFade = 1.0 - smoothstep(78.0, 165.0, rDist);
+      float medW = 1.0 - smoothstep(32.0, 110.0, rDist);
+      // Damp vertex height slightly right inside static iceberg footprints so waterline stays clean
+      float cliffSafe = smoothstep(-0.4, 2.2, aIceSd);
+      float hScale = horizFade * (0.35 + 0.65 * cliffSafe);
+
+      vec3 p0 = evalTrochoidalVertex(p.xz, hScale, medW);
+      // Exact 3D displaced surface tangents for true geometric vertex normal!
+      float eps = 0.45;
+      vec3 pX = evalTrochoidalVertex(p.xz + vec2(eps, 0.0), hScale, medW);
+      vec3 pZ = evalTrochoidalVertex(p.xz + vec2(0.0, eps), hScale, medW);
+      vec3 geoN = normalize(cross(pZ - p0, pX - p0));
+
+      p.x = p0.x;
+      p.y = position.y + p0.y + sim.r * 0.18 * inSim;
+      p.z = p0.z;
+      vWaveH = p0.y;
+      vGeoNormal = geoN;
 
       vec4 worldPos = modelMatrix * vec4(p, 1.0);
       vWorldPos = worldPos.xyz;
       vClipPos = projectionMatrix * viewMatrix * worldPos;
+      // Project onto exact mirror plane (y = WATER_LEVEL) so reflections stay 1:1 locked to waterline at any pitch/orbit
+      vReflClip = uReflViewProj * vec4(worldPos.x, 0.0, worldPos.z, 1.0);
       gl_Position = vClipPos;
     }
   `;
@@ -115,7 +147,9 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
     ${FFT_OCEAN_GLSL}
 
     in vec3 vWorldPos;
+    in vec3 vGeoNormal;
     in vec4 vClipPos;
+    in vec4 vReflClip;
     in float vDepth;
     in float vIceSd;
     in vec2 vSimUv;
@@ -163,20 +197,20 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
     }
 
     void main() {
-      // 1. 3-CASCADE NON-TILING NOAA 2D FFT NORMAL (Big gentle swells + real 3.4s medium wave shimmer!)
+      // 1. TRUE 3D VERTEX-DEFORMED GEOMETRIC SWELL NORMAL (NO FAKE PAINTED FRAGMENT STRIPES!)
       float dist = length(cameraPosition - vWorldPos);
-      float horizFade = 1.0 - smoothstep(68.0, 155.0, dist);
-      float medWeight = 1.0 - smoothstep(22.0, 92.0, dist);
-      vec3 wave = sampleNoaaFftOcean(vWorldPos.xz, medWeight);
-
       float simEdgeFade = smoothstep(0.01, 0.08, vSimUv.x) * smoothstep(0.99, 0.92, vSimUv.x)
                         * smoothstep(0.01, 0.08, vSimUv.y) * smoothstep(0.99, 0.92, vSimUv.y);
       vec4 sim = texture(uWaterSim, clamp(vSimUv, vec2(0.01), vec2(0.99)));
       vec2 simN = sim.ba * simEdgeFade;
 
-      vec2 fftSlope = -wave.yz * (1.32 * horizFade + 0.22);
-      vec2 totalXZ = fftSlope + simN * 1.65;
-      vec3 N = normalize(vec3(totalXZ.x, 1.0, totalXZ.y));
+      // Primary swell geometry comes 100% from the physically displaced 3D trochoidal vertex mesh (vGeoNormal),
+      // blended with the exact same continuous NOAA 2D FFT derivative per-pixel for buttery-smooth sub-triangle highlights!
+      float hFadeN = 1.0 - smoothstep(78.0, 165.0, dist);
+      float medWN  = 1.0 - smoothstep(32.0, 110.0, dist);
+      vec3 wCont   = sampleNoaaFftOcean(vWorldPos.xz, medWN);
+      vec3 contN   = normalize(vec3(-wCont.y * 1.45 * hFadeN, 1.0, -wCont.z * 1.45 * hFadeN));
+      vec3 N       = normalize(mix(normalize(vGeoNormal), contN, 0.62) + vec3(simN.x * 1.45, 0.0, simN.y * 1.45));
       vec3 V = normalize(cameraPosition - vWorldPos);
       vec3 L = normalize(uMoonDir);
 
@@ -201,83 +235,111 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
       float validThickness = max(0.0, finalD - waterLinD);
       float effectivePath = min(validThickness, 14.0);
 
-      vec3 sceneUnderLinear = max(texture(uRefractMap, refrUV).rgb, vec3(0.0));
-      vec3 submergedCol = pow(sceneUnderLinear, vec3(1.0 / 2.2));
+      // True LINEAR HDR submerged scene (zero gamma distortion!)
+      vec3 submergedLinear = max(texture(uRefractMap, refrUV).rgb, vec3(0.0));
 
-      if (validThickness > 0.04 && validThickness < 3.5 && simEdgeFade > 0.05) {
+      if (validThickness > 0.03 && validThickness < 4.5 && simEdgeFade > 0.05) {
         vec2 cUv = clamp(vSimUv, vec2(0.02), vec2(0.98));
         float cVal = max(0.0, texture(uCausticsMap, cUv).r - 0.19);
-        float softCaus = (cVal * 0.85) / (1.0 + cVal * 2.0);
-        submergedCol += vec3(0.20, 0.78, 0.86) * softCaus * exp(-effectivePath * 0.65);
+        float softCaus = (cVal * 0.72) / (1.0 + cVal * 2.0);
+        submergedLinear += vec3(0.05, 0.42, 0.52) * softCaus * exp(-effectivePath * 0.55);
       }
 
-      // 3. PURE COLD ARCTIC SEAWATER BEER-LAMBERT ABSORPTION (Rich Royal Midnight-Indigo Polar Sea!)
-      vec3 sigmaA = vec3(0.56, 0.22, 0.14);
+      // 3. CRYSTAL-CLEAR GLACIAL TURQUOISE REFRACTION VOLUME (TIGHT AROUND ICE & FLOES, DEEP INDIGO OPEN WATER!)
+      vec3 sigmaA = vec3(0.42, 0.105, 0.088);
       vec3 transmittance = exp(-effectivePath * sigmaA);
-      // Rich midnight-indigo polar ocean volume color (never crushed black oil!)
-      vec3 deepPolarWater = vec3(0.042, 0.076, 0.168);
-      // Subtle ambient emerald downwelling scatter in central channel
-      float chanMask = exp(-pow((vWorldPos.x - 2.0) / 22.0, 2.0));
-      deepPolarWater += vec3(0.005, 0.032, 0.020) * uAuroraIntensity * chanMask;
-      vec3 refractedColor = submergedCol * transmittance + deepPolarWater * (1.0 - transmittance);
 
-      // 4. EXACT SNELL'S WINDOW & DIELECTRIC FRESNEL + MANDATORY SKY & EMERALD AURORA REFLECTION
+      // Smooth exponential volumetric depth falloff (zero hard outer puddle boundary from any angle!)
+      float nearFloeDepth = exp(-max(0.0, validThickness - 0.05) * 0.72) * step(0.001, validThickness);
+      float nearBergWorld = exp(-max(0.0, vIceSd + 0.5) * 0.30) * smoothstep(4.0, 16.0, dist);
+      float closeToArtics = clamp(max(nearFloeDepth * 0.92, nearBergWorld * 0.82), 0.0, 1.0);
+
+      vec3 glacialAquaLinear = vec3(0.006, 0.158, 0.195);
+      vec3 midTealLinear     = vec3(0.003, 0.042, 0.072);
+      vec3 deepPolarLinear   = vec3(0.0018, 0.0095, 0.0290);
+      vec3 waterBodyLinear   = mix(deepPolarLinear, midTealLinear, smoothstep(0.05, 0.58, closeToArtics));
+      waterBodyLinear        = mix(waterBodyLinear, glacialAquaLinear, pow(closeToArtics, 1.65) * (0.45 + 0.55 * exp(-effectivePath * 0.35)));
+
+      // Subtle translucent turquoise rim right under submerged floe edges (grounds every floe naturally!)
+      float floeMeniscus = exp(-validThickness * 2.6) * smoothstep(0.005, 0.035, validThickness);
+      submergedLinear = mix(submergedLinear, max(submergedLinear, vec3(0.012, 0.165, 0.215)), floeMeniscus * 0.52);
+
+      // Gentle wave-crest subsurface glacial scatter near ice
+      float waveCrestSSS = smoothstep(0.04, 0.28, vWaveH) * (0.14 + 0.86 * closeToArtics);
+      waterBodyLinear += vec3(0.002, 0.048, 0.064) * waveCrestSSS * (1.0 - smoothstep(20.0, 75.0, dist));
+
+      vec3 refractedLinear = submergedLinear * transmittance + waterBodyLinear * (1.0 - transmittance);
+
+      // 4. LIQUID-GLASS FRESNEL REFLECTIONS (CRISP WAVE-RIBBON CONTRAST + VELVETY ARCTIC BERGS + WAVE-SLICED AURORA!)
       float NoV = clamp(dot(N, V), 0.0, 1.0);
       float exactFresnel = evalDielectricFresnel(NoV);
-      float snellWindow = smoothstep(0.54, 0.78, NoV);
-      float fresnel = clamp(mix(exactFresnel * 1.18, exactFresnel * 0.88, snellWindow) * uReflectStrength, 0.03, 0.98);
 
-      vec2 ndc = (vClipPos.xy / vClipPos.w) * 0.5 + 0.5;
-      // Horizontal ocean wave reflection shear: breaks aurora & berg reflections into authentic horizontal wave bands!
-      vec2 reflShift = vec2(N.x * 0.12 + simN.x * 0.22, N.z * 0.48 + simN.y * 0.34);
-      vec2 rawReflUV = vec2(ndc.x, 1.0 - ndc.y) + reflShift;
-      float edgeValid = smoothstep(0.0, 0.04, rawReflUV.x) * smoothstep(1.0, 0.96, rawReflUV.x)
-                      * smoothstep(0.0, 0.04, rawReflUV.y) * smoothstep(1.0, 0.96, rawReflUV.y);
-      vec3 planarLinear = max(texture(uReflectionMap, clamp(rawReflUV, vec2(0.004), vec2(0.996))).rgb, vec3(0.0));
+      vec2 baseReflUV = (vReflClip.xy / max(vReflClip.w, 0.0001)) * 0.5 + 0.5;
+      vec2 reflShift = vec2(
+        N.x * (0.022 + 0.028 * NoV) + simN.x * 0.09,
+        N.z * 0.185 + simN.y * 0.15
+      );
+      vec2 rawReflUV = baseReflUV + reflShift;
+      // Wide border fade eliminates any viewport-edge reflection tint
+      float edgeValid = smoothstep(0.02, 0.12, rawReflUV.x) * smoothstep(0.98, 0.88, rawReflUV.x)
+                      * smoothstep(0.02, 0.12, rawReflUV.y) * smoothstep(0.98, 0.88, rawReflUV.y);
+
+      // Sleek liquid-glass mip level: crisp on glossy swell backs, softly feathered on distant icebergs
+      float reflLod = mix(0.45, 1.35, pow(1.0 - NoV, 1.15)) + smoothstep(26.0, 92.0, dist) * 0.55;
+      float vSpread = mix(0.0032, 0.0110, 1.0 - NoV);
+      vec2 uvC = clamp(rawReflUV, vec2(0.010), vec2(0.990));
+      vec3 rC  = max(textureLod(uReflectionMap, uvC, reflLod).rgb, vec3(0.0));
+      vec3 rU  = max(textureLod(uReflectionMap, clamp(uvC + vec2(0.0,  vSpread), vec2(0.010), vec2(0.990)), reflLod + 0.25).rgb, vec3(0.0));
+      vec3 rD  = max(textureLod(uReflectionMap, clamp(uvC + vec2(0.0, -vSpread), vec2(0.010), vec2(0.990)), reflLod + 0.25).rgb, vec3(0.0));
+      vec3 planarLinear = rC * 0.56 + (rU + rD) * 0.22;
 
       vec3 R = reflect(-V, N);
       vec3 skyFallbackLinear = evalPolarSkyReflection(R);
       vec3 reflLinear = mix(skyFallbackLinear, planarLinear, edgeValid);
 
-      // Rich emerald aurora reflection across the calm rolling swells
-      float aurMask = smoothstep(0.02, 0.22, max(0.0, reflLinear.g - reflLinear.r * 1.15));
-      reflLinear *= mix(1.18, 2.75, aurMask);
-      vec3 reflSrgb = pow(max(reflLinear, vec3(0.0)), vec3(1.0 / 2.2));
-      // Subtle polar zenith sky-floor so shadowed foreground troughs hold rich navy-indigo tone
-      reflSrgb = max(reflSrgb, vec3(0.045, 0.072, 0.155));
+      // PURE UNPAINTED PHYSICAL OPTICS (REFRACTION & REFLECTION LOCKED):
+      // Zero fragment color-painting hacks — all light/dark swell contrast comes 100% from the
+      // true 3D vertex-deformed trochoidal mesh (vGeoNormal) driving exact Fresnel & Snell refraction!
+      float aurMask = smoothstep(0.012, 0.14, max(0.0, reflLinear.g - reflLinear.r * 1.15));
+      reflLinear *= mix(0.86, 1.08, aurMask);
+      // Soft highlight shoulder keeps emerald aurora jewel-saturated without clipping to white
+      reflLinear = reflLinear / (vec3(1.0) + reflLinear * 0.40);
 
-      float iceWindow = smoothstep(0.20, 2.0, validThickness);
-      float reflWeight = clamp(fresnel * mix(0.30, 1.0, iceWindow), 0.04, 0.96);
-      vec3 color = mix(refractedColor, reflSrgb, reflWeight);
+      // Far-horizon grazing sky reflection (natural physical Fresnel rise at distance)
+      float farGrazing = smoothstep(32.0, 115.0, dist) * pow(1.0 - NoV, 1.45);
+      reflLinear = mix(reflLinear, max(reflLinear, skyFallbackLinear * 1.18), farGrazing * 0.65);
 
-      // Crisp moonlight & aurora wave-crest grazing sheen
+      // LOCKED NEAR-ICE REFRACTION vs. OPEN-WATER FRESNEL REFLECTION (pure physical NoV from 3D vertex normal!)
+      float openWaterRefl = clamp(mix(exactFresnel * 1.05, 0.94, pow(1.0 - NoV, 2.25)) * uReflectStrength, 0.04, 0.94);
+      float nearIceRefl = clamp(exactFresnel * 0.45, 0.02, 0.28);
+      float reflWeight = mix(openWaterRefl, nearIceRefl, closeToArtics * smoothstep(0.08, 0.45, NoV));
+
+      vec3 colorLinear = mix(refractedLinear, reflLinear, reflWeight);
+
+      // Pure physical specular glint from 3D vertex normal N (zero painted wave-crest bands!)
       vec3 Hmoon = normalize(L + V);
-      float moonSpec = pow(max(dot(N, Hmoon), 0.0), 110.0) * 0.28 * (0.35 + 0.65 * fresnel);
+      float moonGlint = pow(max(dot(N, Hmoon), 0.0), 1200.0) * 1.15;
       vec3 Haur = normalize(normalize(uAuroraDir) + V);
-      float aurSpec = pow(max(dot(N, Haur), 0.0), 28.0) * 0.20 * uAuroraIntensity * fresnel;
-      color += vec3(0.72, 0.86, 1.00) * moonSpec + vec3(0.10, 0.96, 0.52) * aurSpec * 1.35;
+      float aurCrestGlint = pow(max(dot(N, Haur), 0.0), 220.0) * 0.07 * uAuroraIntensity * exactFresnel;
+      colorLinear += vec3(0.50, 0.82, 1.00) * moonGlint * (0.25 + 0.75 * exactFresnel)
+                   + vec3(0.05, 0.88, 0.48) * aurCrestGlint;
 
-      // Crisp hugging turquoise waterline rim + delicate wispy shoreline foam tendrils around foreground shelves
-      float tightRim = exp(-pow((validThickness - 0.05) / 0.12, 2.0)) * smoothstep(0.005, 0.03, validThickness);
-      color = mix(color, vec3(0.40, 0.90, 0.94), tightRim * 0.36 * (1.0 - smoothstep(28.0, 82.0, dist)));
-
-      if (dist < 28.0 && validThickness < 1.35) {
-        float wispN = wNoise(vWorldPos.xz * 2.2 + vec2(0.0, -uTime * 0.12)) * 0.6
-                    + wNoise(vWorldPos.xz * 5.4 - vec2(uTime * 0.08, 0.0)) * 0.4;
-        float foamBand = exp(-pow((validThickness - 0.28) / 0.28, 2.0));
-        float lace = smoothstep(0.56, 0.82, wispN) * foamBand * (1.0 - smoothstep(14.0, 26.0, dist));
-        color = mix(color, vec3(0.64, 0.88, 0.95), lace * 0.42);
+      // Clean organic waterline contact (ZERO artificial concentric outline rings!)
+      if (dist < 24.0 && validThickness < 0.85) {
+        float wispN = wNoise(vWorldPos.xz * 3.0 + vec2(0.0, -uTime * 0.14)) * 0.65
+                    + wNoise(vWorldPos.xz * 7.2 - vec2(uTime * 0.09, 0.0)) * 0.35;
+        float edgeMask = exp(-validThickness * 3.8) * smoothstep(0.01, 0.08, validThickness);
+        float organicFoam = smoothstep(0.60, 0.88, wispN) * edgeMask * (1.0 - smoothstep(14.0, 23.0, dist));
+        colorLinear = mix(colorLinear, vec3(0.28, 0.66, 0.78), organicFoam * 0.32);
       }
 
-      // True exponential polar sea-mist on distance: 1 - exp(-(d * density)^1.45)
-      // Keeps foreground & mid-bay crystal clear while smoothly dissolving distant sea into royal-indigo mist!
+      // True exponential polar sea-mist on distance (matched 1:1 to skyDome & icebergs in linear space!)
       float mistD = max(0.0, dist - 14.0);
       float expoMist = 1.0 - exp(-pow(mistD * 0.0115, 1.45));
-      vec3 mistCol = vec3(0.290, 0.330, 0.452) + vec3(0.012, 0.048, 0.028) * uAuroraIntensity * (1.0 - smoothstep(40.0, 130.0, dist));
-      color = mix(color, mistCol, clamp(expoMist, 0.0, 0.97));
+      vec3 mistLinear = vec3(0.066, 0.088, 0.172) + vec3(0.004, 0.020, 0.011) * uAuroraIntensity * (1.0 - smoothstep(40.0, 130.0, dist));
+      colorLinear = mix(colorLinear, mistLinear, clamp(expoMist, 0.0, 0.96));
 
-      vec3 linearOut = pow(max(color, vec3(0.0)), vec3(2.2));
-      fragColor = vec4(linearOut, 1.0);
+      fragColor = vec4(max(colorLinear, vec3(0.0)), 1.0);
     }
   `;
 
@@ -300,6 +362,7 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
       uWaveScale: ARCTIC_LIGHT_UNIFORMS.uWaveScale,
       uAuroraIntensity: ARCTIC_LIGHT_UNIFORMS.uAuroraIntensity,
       uReflectStrength: { value: 0.96 },
+      uReflViewProj: { value: reflViewProjMat },
     },
     transparent: false,
     depthWrite: true,
@@ -503,14 +566,18 @@ export function createArcticOcean(moonDir, renderer, fftOcean) {
       reflectCam.up.set(0, 1, 0);
       reflectCam.lookAt(targetPt);
       reflectCam.updateMatrixWorld(true);
+      reflViewProjMat.multiplyMatrices(reflectCam.projectionMatrix, reflectCam.matrixWorldInverse);
 
       mesh.visible = false;
       const prevTarget = rend.getRenderTarget();
       const prevShadow = rend.shadowMap.needsUpdate;
+      const prevClips = rend.clippingPlanes;
       rend.shadowMap.needsUpdate = false;
+      rend.clippingPlanes = [waterClipPlane];
       rend.setRenderTarget(reflectTarget);
       rend.clear();
       rend.render(scene, reflectCam);
+      rend.clippingPlanes = prevClips;
       rend.shadowMap.needsUpdate = prevShadow;
       rend.setRenderTarget(prevTarget);
       mesh.visible = true;

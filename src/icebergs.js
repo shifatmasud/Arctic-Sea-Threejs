@@ -187,10 +187,10 @@ function createUnifiedRefractiveIceMaterial() {
         float wetBand = (1.0 - smoothstep(0.0, 0.24, elev)) * smoothstep(-0.14, 0.02, elev);
         col *= mix(1.0, 0.64, wetBand * (1.0 - isDistant * 0.85));
 
-        // Organic submerged ice keel (visible through Snell's window in foreground!)
-        float subMask = 1.0 - smoothstep(-0.30, 0.05, elev);
-        float subDepth = exp(-max(0.0, -elev) * 0.95);
-        col = mix(col, vec3(0.14, 0.68, 0.78) * (0.56 + 0.44 * subDepth), subMask * 0.86 * (1.0 - isDistant * 0.92));
+        // Luminous submerged glacial ice skirt (glows vivid aqua-turquoise through Snell's window!)
+        float subMask = 1.0 - smoothstep(-0.35, 0.08, elev);
+        float subDepth = exp(-max(0.0, -elev) * 0.58);
+        col = mix(col, vec3(0.10, 0.82, 0.90) * (0.62 + 0.58 * subDepth), subMask * 0.92 * (1.0 - isDistant * 0.92));
 
         // Atmospheric polar twilight mist on distant peaks
         col = mix(col, vec3(0.24, 0.34, 0.50), isDistant * 0.50);
@@ -255,9 +255,9 @@ function createUnifiedRefractiveIceMaterial() {
           float aFace = clamp(dot(N, A), 0.0, 1.0) * smoothstep(-0.1, 0.6, N.y + 0.28);
           vec3 auroraBounce = vec3(0.05, 0.26, 0.18) * aFace * uAuroraIntensity * (0.45 + 0.55 * rimSSS) * (1.0 - isDistE * 0.70);
 
-          // 4. Subtle underwater turquoise shelf scatter visible through Snell's window
-          float subFade = exp(-max(0.0, -elev) * 1.15) * (1.0 - smoothstep(-0.22, 0.04, elev));
-          vec3 underScatter = vec3(0.10, 0.58, 0.68) * subFade * 0.40 * (1.0 - isDistE * 0.92);
+          // 4. Luminous underwater glacial turquoise shelf scatter (matches real Arctic submerged ice glow!)
+          float subFade = exp(-max(0.0, -elev) * 0.62) * (1.0 - smoothstep(-0.32, 0.06, elev));
+          vec3 underScatter = vec3(0.04, 0.62, 0.72) * subFade * 0.85 * (1.0 - isDistE * 0.92);
 
           gl_FragColor.rgb += (glassySpec + sss + auroraBounce + underScatter);
 
@@ -345,10 +345,10 @@ function createCraggyGlacialMassif({
       wz += uz * carve * flank * (radiusZ * 0.14);
     } else {
       const subD = -uy;
-      const ramFlare = 1.0 + Math.sin(subD * Math.PI) * 0.07;
+      const ramFlare = 1.0 + Math.sin(subD * Math.PI) * 0.24;
       wx *= ramFlare;
       wz *= ramFlare;
-      wy = -subD * 3.4;
+      wy = -subD * 4.2;
     }
 
     pos.setXYZ(i, wx, wy, wz);
@@ -456,8 +456,9 @@ function createRealisticSeaIceFloe(variant = 0) {
         const rimLip = smoothstep(0.60, 0.92, rXZ) * 0.04;
         wy = Math.pow(uy, 0.20) * (variant === 1 ? 0.15 : 0.20) + rimLip * smoothstep(0.2, 0.8, uy);
       } else {
-        rScale *= 1.05;
-        wy = uy * 0.36;
+        // Real Arctic floes have a wider submerged turquoise glacial ram visible through Snell's window!
+        rScale *= 1.24;
+        wy = uy * 0.72;
       }
     } else {
       wy = uy >= 0.0 ? Math.pow(uy, 0.42) * 0.24 : uy * 0.30;
@@ -635,7 +636,7 @@ export function createArcticIcebergsAndFloes(fftOcean) {
     brashSpecs.push({
       x, z,
       sx: s * (0.8 + bRand() * 0.55),
-      sy: s * (0.42 + bRand() * 0.40),
+      sy: s * (0.24 + bRand() * 0.16),
       sz: s * (0.8 + bRand() * 0.55),
       ry: bRand() * Math.PI * 2.0,
     });
